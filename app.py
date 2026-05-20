@@ -152,6 +152,11 @@ def login_page():
 def register_page():
     st.title("Регистрация")
 
+    if st.session_state.pending_verify:
+        email, login = st.session_state.pending_verify
+        verify_page(email, login)
+        return
+
     email = st.text_input("Email")
     login = st.text_input("Логин")
     password = st.text_input("Пароль", type="password")
@@ -163,8 +168,9 @@ def register_page():
         try:
             auth.register(email, login, password)
 
-            st.success("Письмо отправлено")
+            st.session_state.open_mailhog = True
             st.session_state.pending_verify = (email, login)
+            st.session_state.show_register = False
             st.rerun()
 
         except grpc.RpcError as e:
@@ -173,7 +179,6 @@ def register_page():
     if st.button("Назад"):
         st.session_state.show_register = False
         st.rerun()
-
 
 
 def verify_page(email, login):
@@ -255,35 +260,30 @@ def student_page(journal_client):
                 start=start_dt,
                 end=end_dt
             )
-
+            
+            status_codes_resp = call_with_refresh(journal_client.list_status_codes)
+            status_map = {}
+            if status_codes_resp and hasattr(status_codes_resp, 'status_codes'):
+                status_map = {sc.id: sc.full_name for sc in status_codes_resp.status_codes}
+            
             if grades_resp and grades_resp.grades:
                 for g in grades_resp.grades:
                     subject_name = next(
-                        (
-                            name
-                            for name, sid in subjects_map.items()
-                            if sid == g.subject_id
-                        ),
+                        (name for name, sid in subjects_map.items() if sid == g.subject_id),
                         "Неизвестно"
                     )
-
-                    grade_str = (
-                        str(g.grade)
-                        if getattr(g, 'grade', 0) > 0
-                        else f"Статус: {g.status_code_id}"
-                    )
+            
+                    if getattr(g, 'grade', 0) > 0:
+                        grade_str = str(g.grade)
+                    else:
+                        status_name = status_map.get(g.status_code_id, f"Неизвестный статус ({g.status_code_id})")
+                        grade_str = f"Статус: {status_name}"
+            
                     comment = getattr(g, "note", None)
                     if comment:
-                       st.write(
-                           f"{subject_name}: {grade_str} | урок {g.lesson_number} | 💬 {comment}"
-                       )
+                        st.write(f"{subject_name}: {grade_str} | урок {g.lesson_number} | 💬 {comment}")
                     else:
-                        st.write(
-                            f"{subject_name}: {grade_str} | урок {g.lesson_number}"
-                        )
-                    st.write(
-                        f"{subject_name}: {grade_str} | урок {g.lesson_number}"
-                    )
+                        st.write(f"{subject_name}: {grade_str} | урок {g.lesson_number}")
             else:
                 st.info("Оценок нет")
 
@@ -425,39 +425,56 @@ def teacher_page(journal_client):
     # =====================================================
 
     with tab1:
-        student_id = select_from_options(
-            "Ученик",
-            student_options
+        student_id = select_from_options("Ученик", student_options)
+        lesson_number = st.number_input("Номер урока", min_value=1, step=1)
+    
+        status_codes_resp = call_with_refresh(journal_client.list_status_codes)
+        status_options = {}
+        if status_codes_resp and status_codes_resp.status_codes:
+            status_options = {sc.full_name: sc.id for sc in status_codes_resp.status_codes}
+    
+        # Выбор типа отметки
+        mark_type = st.radio(
+            "Тип отметки",
+            ["Оценка", "Статус"],
+            horizontal=True
         )
-
-        lesson_number = st.number_input(
-            "Номер урока",
-            min_value=1,
-            step=1
-        )
-
-        grade = st.number_input(
-            "Оценка",
-            min_value=1,
-            max_value=5,
-            step=1
-        )
-
+    
+        grade_value = None
+        status_value = None
+    
+        if mark_type == "Оценка":
+            grade_value = st.number_input("Оценка", min_value=1, max_value=5, step=1)
+        else:
+            if status_options:
+                selected_status_name = st.selectbox("Статус", list(status_options.keys()))
+                status_value = status_options[selected_status_name]
+            else:
+                st.warning("Нет доступных статус-кодов. Создайте их в панели администратора.")
+                status_value = None
+    
         note = st.text_input("Комментарий")
-
-        if st.button("Сохранить оценку"):
-            call_with_refresh(
-                journal_client.record_grade,
-                class_id=class_id,
-                subject_id=subject_id,
-                student_id=student_id,
-                lesson_number=lesson_number,
-                grade=grade,
-                note=note,
-                date_of_grade=datetime.now()
-            )
-
-            st.success("Оценка сохранена")
+    
+        if st.button("Сохранить отметку"):
+            if not student_id:
+                st.error("Выберите ученика")
+            elif mark_type == "Оценка" and grade_value is None:
+                st.error("Введите оценку")
+            elif mark_type == "Статус" and status_value is None:
+                st.error("Выберите статус")
+            else:
+                call_with_refresh(
+                    journal_client.record_grade,
+                    class_id=class_id,
+                    subject_id=subject_id,
+                    student_id=student_id,
+                    lesson_number=lesson_number,
+                    grade=grade_value,           # None, если выбран статус
+                    status_code_id=status_value, # None, если выбрана оценка
+                    note=note,
+                    date_of_grade=datetime.now()
+                )
+                st.success("Отметка сохранена")
 
     # =====================================================
     # HOMEWORK
@@ -771,17 +788,43 @@ def admin_page(journal_client):
     # =====================================================
 
     elif menu == "Статус-коды":
-        name = st.text_input("Название")
-
+        st.subheader("Создать новый статус-код")
+        name = st.text_input("Название статуса")
         if st.button("Создать статус"):
             call_with_refresh(
                 journal_client.create_status_code,
                 name
             )
-
-            st.success("Создано")
+            st.success("Статус-код создан")
             st.rerun()
-
+    
+        st.divider()
+        st.subheader("Существующие статус-коды")
+    
+        status_codes_resp = call_with_refresh(journal_client.list_status_codes)
+        if status_codes_resp and status_codes_resp.status_codes:
+            for sc in status_codes_resp.status_codes:
+                cols = st.columns([3, 1, 1])
+                cols[0].write(sc.full_name)
+                new_name = cols[1].text_input("Новое название", value=sc.full_name, key=f"edit_{sc.id}")
+                if cols[1].button("Обновить", key=f"upd_{sc.id}"):
+                    call_with_refresh(
+                        journal_client.update_status_code,
+                        sc.id,
+                        new_name
+                    )
+                    st.success("Обновлено")
+                    st.rerun()
+                if cols[2].button("Удалить", key=f"del_{sc.id}"):
+                    call_with_refresh(
+                        journal_client.delete_status_code,
+                        sc.id
+                    )
+                    st.success("Удалено")
+                    st.rerun()
+        else:
+            st.info("Нет созданных статус-кодов")
+            
     # =====================================================
     # TEACHING LOAD
     # =====================================================
