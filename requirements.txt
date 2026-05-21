@@ -4,3 +4,4 @@ protobuf
 streamlit
 pyjwt
 proto-plus
+pyinstaller
